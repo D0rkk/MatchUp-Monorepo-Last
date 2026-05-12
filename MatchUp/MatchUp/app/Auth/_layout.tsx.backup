@@ -1,0 +1,97 @@
+/*import React, { useEffect } from 'react';
+import { Stack, useRouter, useSegments } from 'expo-router';
+import { AuthProvider, useAuth } from '../../src/context/AuthContext';
+import { View, ActivityIndicator } from 'react-native';
+import Colors from '../../src/constants/Colors';
+
+// Navigasyon Kontrolcüsü
+const RootLayoutNav = () => {
+    const { token, isLoading } = useAuth();
+    const segments = useSegments();
+    const router = useRouter();
+
+    useEffect(() => {
+        if (isLoading) return;
+
+        // Şu an hangi gruptayız? (app/auth/... veya app/main/...)
+        const inAuthGroup = segments[0] === 'Auth';
+        
+        // KURAL 1: Token YOKSA ve içeride (main) veya root'ta isek -> Welcome'a at
+        if (!token && !inAuthGroup) {
+            // replace kullanarak geçmişi siliyoruz, geri dönemesin
+            router.replace('/Auth/WelcomeScreen');
+        } 
+        // KURAL 2: Token VARSA ve auth (login/register) ekranındaysa -> Main'e at
+        else if (token && inAuthGroup) {
+            router.replace('/main');
+        }
+    }, [token, isLoading, segments]);
+
+    if (isLoading) {
+        return (
+            <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center', backgroundColor: Colors.dark }}>
+                <ActivityIndicator size="large" color={Colors.primary} />
+            </View>
+        );
+    }
+
+    return (
+        <Stack screenOptions={{ headerShown: false }}>
+            <Stack.Screen name="Auth" options={{ headerShown: false }} />
+            <Stack.Screen name="main" options={{ headerShown: false }} />
+        </Stack>
+    );
+};
+
+const RootLayout = () => {
+    return (
+        <AuthProvider>
+            <RootLayoutNav />
+        </AuthProvider>
+    );
+};
+
+export default RootLayout;*/
+import React, { useEffect } from 'react';
+import { Stack, useRouter } from 'expo-router';
+import { AuthProvider, useAuth } from '../../src/context/AuthContext';
+
+// Navigasyon Mantığı
+const RootLayoutNav = () => {
+    const { token, isLoading } = useAuth();
+    const router = useRouter();
+
+    useEffect(() => {
+        if (isLoading) return;
+
+        // BASİT VE KESİN KURAL:
+        // Eğer token yoksa, kullanıcıyı nerede olursa olsun WelcomeScreen'e at.
+        // Bu, çıkış yapıldığında otomatik olarak çalışacaktır.
+        if (!token) {
+            router.replace('/Auth/WelcomeScreen');
+        }
+        
+        // Not: "Token varsa main'e at" kuralını BURAYA YAZMIYORUZ.
+        // Onu LoginScreen ve Index.tsx halledecek. 
+        // Buraya yazarsak döngüye girer.
+        
+    }, [token, isLoading]);
+
+    return (
+        <Stack screenOptions={{ headerShown: false }}>
+            <Stack.Screen name="index" options={{ headerShown: false }} />
+            <Stack.Screen name="Auth" options={{ headerShown: false }} />
+            <Stack.Screen name="main" options={{ headerShown: false }} />
+        </Stack>
+    );
+};
+
+const RootLayout = () => {
+    return (
+        <AuthProvider>
+            <RootLayoutNav />
+        </AuthProvider>
+    );
+};
+
+export default RootLayout;
