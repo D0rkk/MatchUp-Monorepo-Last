@@ -1,0 +1,14 @@
+{
+  "name": "matchup-monorepo",
+  "version": "1.0.0",
+  "private": true,
+  "description": "MatchUp Frontend and Backend Monorepo Workspace",
+  "scripts": {
+    "start:backend": "npm run dev --prefix MatchUp-Backend",
+    "start:mobile": "npm start --prefix MatchUp/MatchUp",
+    "dev": "npx concurrently -c \"blue.bold,green.bold\" -n \"BACKEND,MOBILE\" \"npm run start:backend\" \"npm run start:mobile\""
+  },
+  "devDependencies": {
+    "concurrently": "^8.2.2"
+  }
+}
