@@ -19,12 +19,12 @@ export default function MapScreen() {
     const [matches, setMatches] = useState<any[]>([]);
     const [loading, setLoading] = useState(!isPicking);
     
-    // Varsayılan Başlangıç Noktası (Türkiye Geneli)
+    // Varsayılan Başlangıç Noktası (Balıkesir Merkezi)
     const [region, setRegion] = useState<Region>({
-        latitude: 39.92077, 
-        longitude: 32.85411, 
-        latitudeDelta: 5.0,
-        longitudeDelta: 5.0,
+        latitude: 39.6484, 
+        longitude: 27.8826, 
+        latitudeDelta: 0.1,
+        longitudeDelta: 0.1,
     });
 
     const [pickedLocation, setPickedLocation] = useState<{lat: number, lng: number} | null>(null);
@@ -34,8 +34,8 @@ export default function MapScreen() {
             fetchMapMatches();
         } else {
             setRegion({
-                latitude: 39.92077, 
-                longitude: 32.85411, 
+                latitude: 39.6484, 
+                longitude: 27.8826, 
                 latitudeDelta: 0.05,
                 longitudeDelta: 0.05
             });

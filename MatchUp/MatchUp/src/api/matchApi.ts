@@ -122,6 +122,36 @@ export const selectMotm = async (matchId: number, motmUserId: number) => {
     }
 };
 
+// Maç için kalan aksiyonları kontrol et (kaptan: değerlendirme ve MOTM)
+export const getMatchActions = async (matchId: number) => {
+    try {
+        const token = await AsyncStorage.getItem('userToken');
+        const response = await fetch(`${API_URL}/matches/${matchId}/actions`, {
+            headers: { 'Authorization': `Bearer ${token}` }
+        });
+        const json = await response.json();
+        if (!response.ok) throw new Error(json.error);
+        return json;
+    } catch (error) {
+        throw error;
+    }
+};
+
+// Bildirimi okundu olarak işaretle
+export const dismissNotification = async (notifId: number) => {
+    try {
+        const token = await AsyncStorage.getItem('userToken');
+        const response = await fetch(`${API_URL}/notifications/${notifId}/read`, {
+            method: 'PUT',
+            headers: { 'Authorization': `Bearer ${token}` }
+        });
+        const json = await response.json();
+        return json;
+    } catch (error) {
+        throw error;
+    }
+};
+
 // ==========================================
 // TURNUVA API FONKSİYONLARI
 // ==========================================

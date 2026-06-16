@@ -11,6 +11,7 @@ interface AuthContextType {
     isLoading: boolean;
     login: (token: string, userData: any) => Promise<void>;
     logout: () => Promise<void>;
+    updateUser: (partialData: any) => Promise<void>;
 }
 
 const AuthContext = createContext<AuthContextType>({
@@ -20,6 +21,7 @@ const AuthContext = createContext<AuthContextType>({
     isLoading: true,
     login: async () => {},
     logout: async () => {},
+    updateUser: async () => {},
 });
 
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -96,6 +98,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         await AsyncStorage.setItem('userData', JSON.stringify(userData));
     };
 
+    const updateUser = async (partialData: any) => {
+        const updatedUser = { ...user, ...partialData };
+        setUser(updatedUser);
+        setIsFacilityOwner(updatedUser?.isFacilityOwner || false);
+        await AsyncStorage.setItem('userData', JSON.stringify(updatedUser));
+    };
+
     const logout = async () => {
         try {
             console.log("🔴 Logout işlemi başladı...");
@@ -111,7 +120,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     };
 
     return (
-        <AuthContext.Provider value={{ user, token, isFacilityOwner, isLoading, login, logout }}>
+        <AuthContext.Provider value={{ user, token, isFacilityOwner, isLoading, login, logout, updateUser }}>
             {children}
         </AuthContext.Provider>
     );

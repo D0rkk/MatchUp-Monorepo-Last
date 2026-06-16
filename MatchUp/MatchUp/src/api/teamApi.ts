@@ -328,7 +328,7 @@ export const getTeamLineupData = async (teamId: number) => {
         throw error;
     }
 };
-export const rateTeam = async (teamId: number, fairPlayRating: number, qualityRating: number) => {
+export const rateTeam = async (teamId: number, fairPlayRating: number, qualityRating: number, matchId: number) => {
     try {
         const token = await AsyncStorage.getItem('userToken');
         const response = await fetch(`${API_URL}/teams/${teamId}/rate`, {
@@ -337,7 +337,7 @@ export const rateTeam = async (teamId: number, fairPlayRating: number, qualityRa
                 'Content-Type': 'application/json',
                 'Authorization': `Bearer ${token}` 
             },
-            body: JSON.stringify({ fairPlayRating, qualityRating })
+            body: JSON.stringify({ fairPlayRating, qualityRating, matchId })
         });
         const json = await response.json();
         if (!response.ok) throw new Error(json.error);

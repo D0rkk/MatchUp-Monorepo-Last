@@ -18,6 +18,7 @@ const RegisterScreen: React.FC = () => {
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [isFacilityOwner, setIsFacilityOwner] = useState(false);
+  const [facilitySecretKey, setFacilitySecretKey] = useState('');
   const [isLoading, setIsLoading] = useState(false);
 
   const handleRegister = async () => {
@@ -41,7 +42,8 @@ const RegisterScreen: React.FC = () => {
             fullName: `${fullName} ${surname}`,
             email,
             password,
-            isFacilityOwner
+            isFacilityOwner,
+            facilitySecretKey: isFacilityOwner ? facilitySecretKey : undefined
         });
 
         // Başarılı olduğunda
@@ -143,6 +145,18 @@ const RegisterScreen: React.FC = () => {
           </View>
           <Text style={styles.checkboxLabel}>Halı saha sahibi olarak kaydol</Text>
         </TouchableOpacity>
+
+        {/* Tesis Doğrulama Kodu */}
+        {isFacilityOwner && (
+          <TextInput
+            style={styles.input}
+            placeholder="Tesis Doğrulama Kodu (Secret Key)"
+            placeholderTextColor={colors.lightGray}
+            value={facilitySecretKey}
+            onChangeText={setFacilitySecretKey}
+            secureTextEntry
+          />
+        )}
 
         <TouchableOpacity 
             style={[styles.button, isLoading && styles.buttonDisabled]} 

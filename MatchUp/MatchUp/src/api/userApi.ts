@@ -79,9 +79,57 @@ export const uploadAvatar = async (avatarBase64: string) => {
             body: JSON.stringify({ avatarBase64 }),
         });
 
-        const json = await response.json();
-        if (!response.ok) throw new Error(json.error);
+        // Önce response'un text halini alalım
+        const responseText = await response.text();
+
+        // JSON parse etmeyi deneyelim
+        let json;
+        try {
+            json = JSON.parse(responseText);
+        } catch (parseError) {
+            // Sunucu JSON yerine HTML döndüyse (ör: 413 Payload Too Large)
+            console.error('Sunucu JSON dışı yanıt döndü:', responseText.substring(0, 200));
+            throw new Error('Sunucu hatası: Fotoğraf boyutu çok büyük olabilir. Daha küçük bir fotoğraf deneyin.');
+        }
+
+        if (!response.ok) throw new Error(json.error || 'Fotoğraf yüklenemedi.');
         return json; // { message, user, status }
+    } catch (error) {
+        throw error;
+    }
+};
+
+export const reportUser = async (userId: number, reason: string) => {
+    try {
+        const token = await AsyncStorage.getItem('userToken');
+        const response = await fetch(`${API_URL}/users/${userId}/report`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'Authorization': `Bearer ${token}`
+            },
+            body: JSON.stringify({ reason })
+        });
+        const json = await response.json();
+        if (!response.ok) throw new Error(json.error || 'Şikayet edilemedi.');
+        return json;
+    } catch (error) {
+        throw error;
+    }
+};
+
+export const blockUser = async (userId: number) => {
+    try {
+        const token = await AsyncStorage.getItem('userToken');
+        const response = await fetch(`${API_URL}/users/${userId}/block`, {
+            method: 'POST',
+            headers: {
+                'Authorization': `Bearer ${token}`
+            }
+        });
+        const json = await response.json();
+        if (!response.ok) throw new Error(json.error || 'Kullanıcı engellenemedi.');
+        return json;
     } catch (error) {
         throw error;
     }

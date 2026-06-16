@@ -1,9 +1,10 @@
 import React, { useEffect, useState } from 'react';
-import { View, Text, StyleSheet, FlatList, TouchableOpacity, Image, ActivityIndicator, Alert, Modal, ScrollView } from 'react-native';
+import { View, Text, StyleSheet, FlatList, TouchableOpacity, Image, ActivityIndicator, Alert, Modal, ScrollView, TextInput } from 'react-native';
 import Colors from '../../src/constants/Colors';
 import { ArrowLeft, Search, UserPlus, X, Target } from 'lucide-react-native';
 import { useRouter } from 'expo-router';
 import { getFreeAgents, invitePlayer } from '../../src/api/teamApi';
+import { reportUser, blockUser } from '../../src/api/userApi';
 import Svg, { Polygon, Line, Text as SvgText, TSpan } from 'react-native-svg';
 
 const POSITIONS = ['TÜMÜ', 'KL', 'SLB', 'STP', 'SGB', 'MOO', 'MDO', 'MO', 'SLO', 'SGO', 'SGK', 'SLK', 'SNT'];
@@ -17,6 +18,10 @@ export default function DiscoverScreen() {
 
     // Seçili oyuncunun detay modali
     const [selectedPlayer, setSelectedPlayer] = useState<any | null>(null);
+
+    // Şikayet Modali
+    const [reportModalVisible, setReportModalVisible] = useState(false);
+    const [reportReason, setReportReason] = useState('');
 
     useEffect(() => {
         const fetchPlayers = async () => {
@@ -60,6 +65,67 @@ export default function DiscoverScreen() {
                 }
             }}
         ]);
+    };
+
+    const handleMoreOptions = () => {
+        if (!selectedPlayer) return;
+        Alert.alert(
+            "Seçenekler",
+            `${selectedPlayer.full_name} için işlem seçin:`,
+            [
+                { text: "İptal", style: "cancel" },
+                {
+                    text: "Şikayet Et",
+                    onPress: () => {
+                        setReportReason('');
+                        setReportModalVisible(true);
+                    }
+                },
+                {
+                    text: "Engelle",
+                    style: "destructive",
+                    onPress: handleBlock
+                }
+            ]
+        );
+    };
+
+    const submitReport = async () => {
+        if (!reportReason.trim()) return Alert.alert("Hata", "Lütfen bir sebep belirtin.");
+        try {
+            await reportUser(selectedPlayer.id, reportReason);
+            Alert.alert("Başarılı", "Şikayetiniz incelemek üzere iletildi.");
+            setReportModalVisible(false);
+        } catch (error: any) {
+            Alert.alert("Hata", error.message || "Şikayet gönderilemedi.");
+        }
+    };
+
+    const handleBlock = () => {
+        if (!selectedPlayer) return;
+        Alert.alert(
+            "Emin misiniz?",
+            `${selectedPlayer.full_name} adlı kullanıcıyı engellemek istediğinize emin misiniz? Onu bir daha göremezsiniz.`,
+            [
+                { text: "Vazgeç", style: "cancel" },
+                {
+                    text: "Engelle",
+                    style: "destructive",
+                    onPress: async () => {
+                        try {
+                            await blockUser(selectedPlayer.id);
+                            Alert.alert("Başarılı", "Kullanıcı engellendi.");
+                            setSelectedPlayer(null);
+                            // Listeden çıkar
+                            setAllPlayers(prev => prev.filter(p => p.id !== selectedPlayer.id));
+                            setFilteredPlayers(prev => prev.filter(p => p.id !== selectedPlayer.id));
+                        } catch (error: any) {
+                            Alert.alert("Hata", error.message || "Kullanıcı engellenemedi.");
+                        }
+                    }
+                }
+            ]
+        );
     };
 
     // ÖRÜMCEK AĞI (SADECE GÖSTERİM)
@@ -199,7 +265,14 @@ export default function DiscoverScreen() {
                         <View style={styles.modalView}>
                             <View style={styles.modalHeader}>
                                 <Text style={styles.modalTitle}>Oyuncu Raporu</Text>
-                                <TouchableOpacity onPress={() => setSelectedPlayer(null)}><X size={24} color={Colors.dark} /></TouchableOpacity>
+                                <View style={{ flexDirection: 'row', gap: 15, alignItems: 'center' }}>
+                                    <TouchableOpacity onPress={handleMoreOptions}>
+                                        <Text style={{ fontSize: 24, color: Colors.dark, fontWeight: 'bold', paddingBottom: 10 }}>...</Text>
+                                    </TouchableOpacity>
+                                    <TouchableOpacity onPress={() => setSelectedPlayer(null)}>
+                                        <X size={24} color={Colors.dark} />
+                                    </TouchableOpacity>
+                                </View>
                             </View>
 
                             <ScrollView showsVerticalScrollIndicator={false}>
@@ -238,6 +311,32 @@ export default function DiscoverScreen() {
                             </ScrollView>
                         </View>
                     )}
+                </View>
+            </Modal>
+
+            {/* ŞİKAYET MODALI */}
+            <Modal animationType="fade" transparent={true} visible={reportModalVisible} onRequestClose={() => setReportModalVisible(false)}>
+                <View style={styles.modalOverlay}>
+                    <View style={styles.reportModalView}>
+                        <View style={styles.modalHeader}>
+                            <Text style={styles.modalTitle}>Kullanıcıyı Şikayet Et</Text>
+                            <TouchableOpacity onPress={() => setReportModalVisible(false)}><X size={24} color={Colors.dark} /></TouchableOpacity>
+                        </View>
+                        <Text style={{ fontSize: 14, color: Colors.secondary, marginBottom: 15 }}>
+                            Lütfen şikayet sebebinizi kısaca açıklayın.
+                        </Text>
+                        <TextInput
+                            style={styles.reportInput}
+                            placeholder="Şikayet sebebi (Örn: Uygunsuz davranış, küfür...)"
+                            value={reportReason}
+                            onChangeText={setReportReason}
+                            multiline
+                            numberOfLines={4}
+                        />
+                        <TouchableOpacity style={[styles.inviteButton, { backgroundColor: Colors.danger, marginTop: 10 }]} onPress={submitReport}>
+                            <Text style={styles.inviteButtonText}>Şikayeti Gönder</Text>
+                        </TouchableOpacity>
+                    </View>
                 </View>
             </Modal>
         </View>
@@ -293,5 +392,8 @@ const styles = StyleSheet.create({
     skillsCard: { backgroundColor: '#f9f9f9', borderRadius: 20, padding: 20, marginBottom: 20, alignItems: 'center' },
 
     inviteButton: { backgroundColor: Colors.success, flexDirection: 'row', paddingVertical: 15, borderRadius: 15, justifyContent: 'center', alignItems: 'center', elevation: 2, marginBottom: 20 },
-    inviteButtonText: { color: 'white', fontWeight: 'bold', fontSize: 16 }
+    inviteButtonText: { color: 'white', fontWeight: 'bold', fontSize: 16 },
+
+    reportModalView: { backgroundColor: 'white', borderRadius: 25, padding: 25, width: '90%' },
+    reportInput: { borderWidth: 1, borderColor: '#ddd', borderRadius: 15, padding: 15, minHeight: 100, textAlignVertical: 'top', marginBottom: 15, fontSize: 15 }
 });

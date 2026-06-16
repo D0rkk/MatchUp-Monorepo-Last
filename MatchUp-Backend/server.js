@@ -16,7 +16,47 @@ const io = new Server(server, {
 });
 
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: '50mb' }));
+app.use(express.urlencoded({ limit: '50mb', extended: true }));
+
+// ==========================================
+// DB INIT: Şikayet ve Engelleme Tabloları
+// ==========================================
+(async () => {
+    try {
+        await db.query(`
+            CREATE TABLE IF NOT EXISTS user_blocks (
+                id SERIAL PRIMARY KEY,
+                blocker_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+                blocked_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(blocker_id, blocked_id)
+            );
+        `);
+        await db.query(`
+            CREATE TABLE IF NOT EXISTS user_reports (
+                id SERIAL PRIMARY KEY,
+                reporter_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+                reported_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+                reason TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+        `);
+        console.log("✅ Social Security (Reports/Blocks) tables initialized.");
+    } catch (err) {
+        console.error("❌ Failed to initialize Social Security tables:", err);
+    }
+})();
+
+// DB INIT: notifications tablosuna reference_id sütunu ekle (maç bildirimleri için)
+(async () => {
+    try {
+        await db.query(`ALTER TABLE notifications ADD COLUMN IF NOT EXISTS reference_id INTEGER`);
+        console.log("✅ Notifications reference_id column ensured.");
+    } catch (err) {
+        console.error("❌ Failed to add reference_id to notifications:", err);
+    }
+})();
 
 // ==========================================
 // 1. SUNUCU TEST & AUTH (KİMLİK DOĞRULAMA)
@@ -31,17 +71,31 @@ app.get('/api/db-test', async (req, res) => {
 });
 
 app.post('/api/auth/register', async (req, res) => {
-    const { fullName, email, password, isFacilityOwner } = req.body;
+    const { fullName, email, password, isFacilityOwner, facilitySecretKey } = req.body;
     if (!fullName || !email || !password) return res.status(400).json({ error: 'Lütfen tüm alanları doldurun.' });
+
+    let finalRole = 'player';
+    let finalIsFacilityOwner = false;
+
+    if (isFacilityOwner) {
+        if (!facilitySecretKey || facilitySecretKey !== 'MATCHUP_ADMIN_2026') {
+            return res.status(400).json({ error: 'Geçersiz Tesis Doğrulama Kodu.' });
+        }
+        finalRole = 'pitch_owner';
+        finalIsFacilityOwner = true;
+    }
 
     try {
         const userCheck = await db.query('SELECT * FROM users WHERE email = $1', [email]);
         if (userCheck.rows.length > 0) return res.status(400).json({ error: 'Bu email adresiyle zaten kayıtlı bir kullanıcı var.' });
 
         const passwordHash = await bcrypt.hash(password, 10);
-        const newUser = await db.query('INSERT INTO users (full_name, email, password_hash, is_facility_owner) VALUES ($1, $2, $3, $4) RETURNING id, full_name, email, is_facility_owner, role', [fullName, email, passwordHash, isFacilityOwner || false]);
+        const newUser = await db.query(
+            'INSERT INTO users (full_name, email, password_hash, is_facility_owner, role) VALUES ($1, $2, $3, $4, $5) RETURNING id, full_name, email, is_facility_owner, role', 
+            [fullName, email, passwordHash, finalIsFacilityOwner, finalRole]
+        );
         
-        const token = jwt.sign({ id: newUser.rows[0].id, role: newUser.rows[0].role || 'player', isFacilityOwner: newUser.rows[0].is_facility_owner }, process.env.JWT_SECRET, { expiresIn: '7d' });
+        const token = jwt.sign({ id: newUser.rows[0].id, role: newUser.rows[0].role, isFacilityOwner: newUser.rows[0].is_facility_owner }, process.env.JWT_SECRET, { expiresIn: '7d' });
         res.status(201).json({ message: 'Kullanıcı başarıyla oluşturuldu! 🎉', user: newUser.rows[0], token: token, status: 'success' });
     } catch (err) { res.status(500).json({ error: 'Sunucu hatası oluştu.' }); }
 });
@@ -207,7 +261,7 @@ app.post('/api/matches', authenticateToken, async (req, res) => {
 
 app.get('/api/matches', async (req, res) => {
     try {
-        const query = `SELECT m.id, m.date, m.location, m.status, m.created_by, m.score_home, m.score_away, m.motm_user_id, t1.name as home_team_name, t1.captain_id as home_captain_id, t2.name as away_team_name, t2.captain_id as away_captain_id FROM matches m JOIN teams t1 ON m.home_team_id = t1.id LEFT JOIN teams t2 ON m.away_team_id = t2.id ORDER BY m.date DESC`;
+        const query = `SELECT m.id, m.date, m.location, m.latitude, m.longitude, m.status, m.created_by, m.score_home, m.score_away, m.motm_user_id, m.motm_home_user_id, m.motm_away_user_id, t1.name as home_team_name, t1.captain_id as home_captain_id, t2.name as away_team_name, t2.captain_id as away_captain_id FROM matches m JOIN teams t1 ON m.home_team_id = t1.id LEFT JOIN teams t2 ON m.away_team_id = t2.id ORDER BY m.id DESC`;
         const result = await db.query(query);
         res.json(result.rows);
     } catch (err) { res.status(500).json({ error: 'Maçlar getirilemedi.' }); }
@@ -297,6 +351,24 @@ app.put('/api/matches/:id/score', authenticateToken, async (req, res) => {
                     else { feedTitle = `Dostluk Kazandı!`; feedDesc = `${match.home_team_name} ile ${match.away_team_name} sahadan ${sHome}-${sAway} beraberlikle ayrıldı.`; }
 
                     await db.query('INSERT INTO feed_events (event_type, title, description, icon_type, reference_id) VALUES ($1, $2, $3, $4, $5)', ['match_result', feedTitle, feedDesc, 'trophy', matchId]);
+
+                    // === MAÇ SONU BİLDİRİMLERİ ===
+                    // Her iki kaptana: Rakibi Değerlendir + Maçın Yıldızını Seç
+                    const captains = [
+                        { id: match.home_captain, myTeamId: match.home_team_id, opponentTeamId: match.away_team_id, opponentName: match.away_team_name },
+                        { id: match.away_captain, myTeamId: match.away_team_id, opponentTeamId: match.home_team_id, opponentName: match.home_team_name }
+                    ];
+                    for (const cap of captains) {
+                        await db.query(
+                            `INSERT INTO notifications (user_id, title, message, type, reference_id) VALUES ($1, $2, $3, $4, $5)`,
+                            [cap.id, '⚖️ Rakibi Değerlendir', `${cap.opponentName} takımını centilmenlik ve oyun kalitesi açısından puanla.`, 'match_rate', matchId]
+                        );
+                        await db.query(
+                            `INSERT INTO notifications (user_id, title, message, type, reference_id) VALUES ($1, $2, $3, $4, $5)`,
+                            [cap.id, '🌟 Maçın Yıldızını Seç', `Kendi takımından bu maçta en iyi performansı gösteren oyuncuyu seç.`, 'match_motm', matchId]
+                        );
+                    }
+
                     await db.query('COMMIT'); 
                     
                     message = `Maç tescillendi! Puan durumu güncellendi. (Ev: ${sHome} - Dep: ${sAway}) 🏁`;
@@ -394,9 +466,9 @@ app.put('/api/teams/members/:membershipId', authenticateToken, async (req, res) 
 app.get('/api/notifications', authenticateToken, async (req, res) => {
     const userId = req.user.id;
     try {
-        let notifications = [];
-        
-        // Kullanıcı kaptan ise: Takımına katılım isteği yapan oyuncuları göster
+        // Genel bildirimler (Özel olarak ele alınanlar hariç)
+        const general = await db.query(`SELECT * FROM notifications WHERE user_id = $1 AND is_read = false AND type NOT IN ('team_invite', 'match_rate', 'match_motm') ORDER BY created_at DESC`, [userId]);
+        let notifications = general.rows;
         const captainCheck = await db.query('SELECT id, name FROM teams WHERE captain_id = $1', [userId]);
         for (let team of captainCheck.rows) {
             const requests = await db.query(
@@ -411,7 +483,7 @@ app.get('/api/notifications', authenticateToken, async (req, res) => {
         
         // Kullanıcıya gelen takım davetlerini göster
         const invites = await db.query(
-            `SELECT t.id as team_id, t.name as team_name, t.logo_url as avatar_url, u.full_name as user_name, tm.user_id as target_user_id, tm.id as membership_id, 'invite' as type 
+            `SELECT t.id as team_id, t.name as team_name, NULL as avatar_url, u.full_name as user_name, tm.user_id as target_user_id, tm.id as membership_id, 'invite' as type 
              FROM team_members tm 
              JOIN teams t ON tm.team_id = t.id 
              JOIN users u ON t.captain_id = u.id 
@@ -419,6 +491,56 @@ app.get('/api/notifications', authenticateToken, async (req, res) => {
             [userId]
         );
         notifications = [...notifications, ...invites.rows];
+
+        // Maç sonu değerlendirme bildirimleri (match_rate & match_motm)
+        const matchNotifs = await db.query(
+            `SELECT n.id, n.title, n.message, n.type, n.reference_id as match_id, n.is_read,
+                    m.home_team_id, m.away_team_id, m.motm_user_id,
+                    t1.name as home_team_name, t1.captain_id as home_captain,
+                    t2.name as away_team_name, t2.captain_id as away_captain
+             FROM notifications n
+             JOIN matches m ON n.reference_id = m.id
+             JOIN teams t1 ON m.home_team_id = t1.id
+             JOIN teams t2 ON m.away_team_id = t2.id
+             WHERE n.user_id = $1 AND n.type IN ('match_rate', 'match_motm') AND n.is_read = false
+             ORDER BY n.created_at DESC`,
+            [userId]
+        );
+
+        // Sadece henüz yapmadığı aksiyonları göster
+        for (const mn of matchNotifs.rows) {
+            if (mn.type === 'match_rate') {
+                // Kaptan, rakip takımı zaten değerlendirmiş mi?
+                const opponentTeamId = String(mn.home_captain) === String(userId) ? mn.away_team_id : mn.home_team_id;
+                const alreadyRated = await db.query('SELECT id FROM team_ratings WHERE team_id = $1 AND rater_user_id = $2 AND match_id = $3', [opponentTeamId, userId, mn.match_id]);
+                if (alreadyRated.rows.length > 0) {
+                    await db.query('UPDATE notifications SET is_read = true WHERE id = $1', [mn.id]);
+                    continue;
+                }
+            }
+            if (mn.type === 'match_motm') {
+                // Maçın yıldızı zaten seçilmiş mi?
+                if (mn.motm_user_id) {
+                    await db.query('UPDATE notifications SET is_read = true WHERE id = $1', [mn.id]);
+                    continue;
+                }
+            }
+
+            const opponentTeamId = String(mn.home_captain) === String(userId) ? mn.away_team_id : mn.home_team_id;
+            const opponentName = String(mn.home_captain) === String(userId) ? mn.away_team_name : mn.home_team_name;
+            const myTeamId = String(mn.home_captain) === String(userId) ? mn.home_team_id : mn.away_team_id;
+
+            notifications.push({
+                id: mn.id,
+                type: mn.type,
+                title: mn.title,
+                message: mn.message,
+                match_id: mn.match_id,
+                opponent_team_id: opponentTeamId,
+                opponent_name: opponentName,
+                my_team_id: myTeamId
+            });
+        }
         
         res.json(notifications);
     } catch (err) { res.status(500).json({ error: 'Bildirimler alınamadı.' }); }
@@ -480,43 +602,218 @@ app.get('/api/users/badges', authenticateToken, async (req, res) => {
 
 app.post('/api/users/badges/check', authenticateToken, async (req, res) => {
     const userId = req.user.id;
-    const earnedBadges = ['rookie'];
+    const earnedBadges = [];
     try {
-        const captainCheck = await db.query('SELECT id FROM teams WHERE captain_id = $1 LIMIT 1', [userId]);
-        if (captainCheck.rows.length > 0) earnedBadges.push('captain');
-        const statsCheck = await db.query('SELECT pace FROM player_stats WHERE user_id = $1', [userId]);
-        if (statsCheck.rows.length > 0 && statsCheck.rows[0].pace !== 50) earnedBadges.push('star');
+        const existingResult = await db.query('SELECT badge_key FROM user_badges WHERE user_id = $1', [userId]);
+        const existingBadges = existingResult.rows.map(r => r.badge_key);
+
+        const checkAndAdd = (key, condition) => {
+            if (!existingBadges.includes(key) && condition) earnedBadges.push(key);
+        };
+
+        const rookieQ = await db.query(`SELECT 1 FROM matches m JOIN team_members tm ON (m.home_team_id = tm.team_id OR m.away_team_id = tm.team_id) WHERE m.status = 'completed' AND tm.user_id = $1 LIMIT 1`, [userId]);
+        checkAndAdd('rookie', rookieQ.rows.length > 0);
+
+        const mwQ = await db.query(`SELECT COUNT(DISTINCT team_id) as cnt FROM team_members WHERE user_id = $1 AND status = 'invited'`, [userId]);
+        checkAndAdd('most_wanted', parseInt(mwQ.rows[0].cnt) >= 5);
+
+        const gfQ = await db.query(`SELECT COUNT(*) as cnt FROM matches WHERE motm_user_id = $1 OR motm_home_user_id = $1 OR motm_away_user_id = $1`, [userId]);
+        checkAndAdd('golden_flash', parseInt(gfQ.rows[0].cnt) >= 5);
+
+        const llQ = await db.query(`SELECT MAX(cnt) as max_cnt FROM (SELECT tm.team_id, COUNT(m.id) as cnt FROM team_members tm JOIN matches m ON (m.home_team_id = tm.team_id OR m.away_team_id = tm.team_id) WHERE tm.user_id = $1 AND m.status = 'completed' GROUP BY tm.team_id) as sub`, [userId]);
+        checkAndAdd('loyal_legionnaire', llQ.rows[0].max_cnt && parseInt(llQ.rows[0].max_cnt) >= 20);
+
+        const travelerQ = await db.query(`SELECT COUNT(DISTINCT m.facility_id) as cnt FROM matches m JOIN team_members tm ON (m.home_team_id = tm.team_id OR m.away_team_id = tm.team_id) WHERE tm.user_id = $1 AND m.status = 'completed' AND m.facility_id IS NOT NULL`, [userId]);
+        checkAndAdd('traveler', parseInt(travelerQ.rows[0].cnt) >= 5);
+
+        const invQ = await db.query(`SELECT 1 FROM teams WHERE id IN (SELECT team_id FROM team_members WHERE user_id = $1) AND played >= 5 AND losses = 0 LIMIT 1`, [userId]);
+        checkAndAdd('invincibles', invQ.rows.length > 0);
+
+        const mmQ = await db.query(`SELECT SUM(wins) as tot_wins FROM teams WHERE captain_id = $1`, [userId]);
+        checkAndAdd('mastermind', mmQ.rows[0].tot_wins && parseInt(mmQ.rows[0].tot_wins) >= 15);
+
+        const smQ = await db.query(`SELECT 1 FROM matches m JOIN teams t ON (m.home_team_id = t.id OR m.away_team_id = t.id) WHERE t.captain_id = $1 AND (m.motm_home_user_id != $1 AND m.motm_away_user_id != $1) AND (m.motm_home_user_id IS NOT NULL OR m.motm_away_user_id IS NOT NULL) LIMIT 1`, [userId]);
+        checkAndAdd('scout_master', smQ.rows.length > 0);
+
+        const gsQ = await db.query(`SELECT 1 FROM matches m JOIN teams t1 ON m.home_team_id = t1.id JOIN teams t2 ON m.away_team_id = t2.id WHERE m.status = 'completed' AND ( (t1.captain_id = $1 AND m.score_home > m.score_away AND t1.rank - t2.rank >= 10) OR (t2.captain_id = $1 AND m.score_away > m.score_home AND t2.rank - t1.rank >= 10) ) LIMIT 1`, [userId]);
+        checkAndAdd('giant_slayer', gsQ.rows.length > 0);
+
+        const wallQ = await db.query(`SELECT COUNT(*) as cnt FROM matches m JOIN teams t ON (m.home_team_id = t.id OR m.away_team_id = t.id) WHERE t.captain_id = $1 AND m.status = 'completed' AND ((m.home_team_id = t.id AND m.score_away = 0) OR (m.away_team_id = t.id AND m.score_home = 0))`, [userId]);
+        checkAndAdd('the_wall', parseInt(wallQ.rows[0].cnt) >= 3);
+
+        const knightQ = await db.query(`SELECT 1 FROM teams WHERE id IN (SELECT team_id FROM team_members WHERE user_id = $1) AND played >= 10 AND fair_play_score >= 4.5 LIMIT 1`, [userId]);
+        checkAndAdd('knight', knightQ.rows.length > 0);
+
+        const fjQ = await db.query(`SELECT COUNT(*) as cnt FROM team_ratings WHERE rater_user_id = $1`, [userId]);
+        checkAndAdd('fair_judge', parseInt(fjQ.rows[0].cnt) >= 10);
+
+        const peaceQ = await db.query(`SELECT COUNT(*) as cnt FROM matches m JOIN teams t ON (m.home_team_id = t.id OR m.away_team_id = t.id) WHERE t.captain_id = $1 AND m.status = 'completed'`, [userId]);
+        checkAndAdd('peacemaker', parseInt(peaceQ.rows[0].cnt) >= 10);
+
+        const vipQ = await db.query(`SELECT MAX(cnt) as max_cnt FROM (SELECT facility_id, COUNT(*) as cnt FROM matches m JOIN team_members tm ON (m.home_team_id = tm.team_id OR m.away_team_id = tm.team_id) WHERE tm.user_id = $1 AND m.status = 'completed' AND m.facility_id IS NOT NULL GROUP BY facility_id) as sub`, [userId]);
+        checkAndAdd('vip_regular', vipQ.rows[0].max_cnt && parseInt(vipQ.rows[0].max_cnt) >= 10);
+
+        let th = false, glad = false, host = false, fest = false;
+        try {
+            const thQ = await db.query(`SELECT 1 FROM tournaments t JOIN tournament_teams tt ON t.id = tt.tournament_id WHERE t.status = 'completed' AND tt.is_champion = true AND tt.team_id IN (SELECT team_id FROM team_members WHERE user_id = $1) LIMIT 1`, [userId]);
+            th = thQ.rows.length > 0;
+            const gladQ = await db.query(`SELECT COUNT(*) as cnt FROM tournament_matches WHERE motm_user_id = $1`, [userId]);
+            glad = parseInt(gladQ.rows[0].cnt) >= 2;
+        } catch (e) { }
+        checkAndAdd('trophy_hunter', th);
+        checkAndAdd('gladiator', glad);
+
+        const hostQ = await db.query(`SELECT COUNT(*) as cnt FROM matches m JOIN facilities f ON m.facility_id = f.id WHERE f.owner_id = $1 AND m.status = 'completed'`, [userId]);
+        checkAndAdd('the_host', parseInt(hostQ.rows[0].cnt) >= 50);
+
+        try {
+            const festQ = await db.query(`SELECT COUNT(*) as cnt FROM tournaments t JOIN facilities f ON t.facility_id = f.id WHERE f.owner_id = $1 AND t.status = 'completed' AND t.team_count >= 8`, [userId]);
+            fest = parseInt(festQ.rows[0].cnt) > 0;
+        } catch (e) { }
+        checkAndAdd('festival_boss', fest);
 
         for (const badge of earnedBadges) {
-            await db.query(`INSERT INTO user_badges (user_id, badge_key) VALUES ($1, $2) ON CONFLICT (user_id, badge_key) DO NOTHING`, [userId, badge]);
+            if (!existingBadges.includes(badge)) {
+                await db.query(`INSERT INTO user_badges (user_id, badge_key) VALUES ($1, $2)`, [userId, badge]);
+            }
         }
-        res.json({ success: true, earned: earnedBadges });
-    } catch (err) { res.status(500).json({ error: 'Rozet kontrolü başarısız.' }); }
+        res.json({ success: true, newBadges: earnedBadges, allBadges: [...existingBadges, ...earnedBadges] });
+    } catch (err) { 
+        console.error(err);
+        res.status(500).json({ error: 'Rozet kontrolü başarısız.' }); 
+    }
+});
+
+// ==========================================
+// 2.5 KULLANICI ŞİKAYET VE ENGELLEME
+// ==========================================
+app.post('/api/users/:id/report', authenticateToken, async (req, res) => {
+    const reportedId = req.params.id;
+    const reporterId = req.user.id;
+    const { reason } = req.body;
+    
+    if (!reason) return res.status(400).json({ error: 'Lütfen bir şikayet sebebi belirtin.' });
+    if (reportedId == reporterId) return res.status(400).json({ error: 'Kendinizi şikayet edemezsiniz.' });
+
+    try {
+        await db.query(
+            'INSERT INTO user_reports (reporter_id, reported_id, reason) VALUES ($1, $2, $3)',
+            [reporterId, reportedId, reason]
+        );
+        res.status(200).json({ success: true, message: 'Şikayetiniz başarıyla iletildi.' });
+    } catch (err) {
+        console.error("Şikayet hatası:", err);
+        res.status(500).json({ error: 'Şikayet işlemi sırasında bir hata oluştu.' });
+    }
+});
+
+app.post('/api/users/:id/block', authenticateToken, async (req, res) => {
+    const blockedId = req.params.id;
+    const blockerId = req.user.id;
+
+    if (blockedId == blockerId) return res.status(400).json({ error: 'Kendinizi engelleyemezsiniz.' });
+
+    try {
+        // Zaten engellemiş mi kontrol et
+        const check = await db.query('SELECT id FROM user_blocks WHERE blocker_id = $1 AND blocked_id = $2', [blockerId, blockedId]);
+        if (check.rows.length > 0) {
+            return res.status(400).json({ error: 'Bu kullanıcıyı zaten engellediniz.' });
+        }
+
+        await db.query(
+            'INSERT INTO user_blocks (blocker_id, blocked_id) VALUES ($1, $2)',
+            [blockerId, blockedId]
+        );
+        res.status(200).json({ success: true, message: 'Kullanıcı engellendi.' });
+    } catch (err) {
+        console.error("Engelleme hatası:", err);
+        res.status(500).json({ error: 'Engelleme işlemi sırasında bir hata oluştu.' });
+    }
 });
 
 app.post('/api/teams/:id/rate', authenticateToken, async (req, res) => {
-    const { fairPlayRating, qualityRating } = req.body;
+    const { fairPlayRating, qualityRating, matchId } = req.body;
     try {
-        const existing = await db.query('SELECT id FROM team_ratings WHERE team_id = $1 AND rater_user_id = $2', [req.params.id, req.user.id]);
-        if (existing.rows.length > 0) return res.status(400).json({ error: 'Bu takımı zaten değerlendirdiniz.' });
-        await db.query('INSERT INTO team_ratings (team_id, rater_user_id, fair_play_rating, quality_rating) VALUES ($1, $2, $3, $4)', [req.params.id, req.user.id, fairPlayRating, qualityRating]);
+        const existing = await db.query('SELECT id FROM team_ratings WHERE team_id = $1 AND rater_user_id = $2 AND match_id = $3', [req.params.id, req.user.id, matchId]);
+        if (existing.rows.length > 0) return res.status(400).json({ error: 'Bu takımı bu maç için zaten değerlendirdiniz.' });
+        await db.query('INSERT INTO team_ratings (team_id, rater_user_id, fair_play_rating, quality_rating, match_id) VALUES ($1, $2, $3, $4, $5)', [req.params.id, req.user.id, fairPlayRating, qualityRating, matchId]);
         const avgResult = await db.query(`SELECT AVG(fair_play_rating) as avg_fp, AVG(quality_rating) as avg_q, COUNT(id) as count FROM team_ratings WHERE team_id = $1`, [req.params.id]);
         await db.query('UPDATE teams SET fair_play_score = $1, quality_score = $2, rating_count = $3 WHERE id = $4', [avgResult.rows[0].avg_fp, avgResult.rows[0].avg_q, avgResult.rows[0].count, req.params.id]);
         res.json({ success: true, message: 'Değerlendirme başarıyla kaydedildi! ⭐' });
-    } catch (err) { res.status(500).json({ error: 'Değerlendirme yapılamadı.' }); }
+    } catch (err) { 
+        console.error("RATE TEAM ERROR:", err);
+        require('fs').writeFileSync('rate_error.log', err.toString() + '\\n' + err.stack);
+        res.status(500).json({ error: 'Değerlendirme yapılamadı.' }); 
+    }
 });
 
 app.post('/api/matches/:id/motm', authenticateToken, async (req, res) => {
     const matchId = req.params.id;
     try {
-        const matchCheck = await db.query('SELECT status, motm_user_id FROM matches WHERE id = $1', [matchId]);
-        if (matchCheck.rows[0].status !== 'finished') return res.status(400).json({ error: 'Sadece bitmiş maçlar için yıldız seçilebilir.' });
-        if (matchCheck.rows[0].motm_user_id) return res.status(400).json({ error: 'Bu maçın yıldızı zaten seçilmiş!' });
+        const matchCheck = await db.query(`SELECT m.status, m.motm_home_user_id, m.motm_away_user_id, t1.captain_id as home_cap, t2.captain_id as away_cap 
+                                           FROM matches m 
+                                           JOIN teams t1 ON m.home_team_id = t1.id 
+                                           JOIN teams t2 ON m.away_team_id = t2.id 
+                                           WHERE m.id = $1`, [matchId]);
+        if (matchCheck.rows.length === 0) return res.status(404).json({ error: 'Maç bulunamadı.' });
+        const match = matchCheck.rows[0];
+        if (match.status !== 'finished') return res.status(400).json({ error: 'Sadece bitmiş maçlar için yıldız seçilebilir.' });
         
-        await db.query('UPDATE matches SET motm_user_id = $1 WHERE id = $2', [req.body.motmUserId, matchId]);
+        const isHomeCaptain = String(match.home_cap) === String(req.user.id);
+        const isAwayCaptain = String(match.away_cap) === String(req.user.id);
+        
+        if (isHomeCaptain) {
+            if (match.motm_home_user_id) return res.status(400).json({ error: 'Ev sahibi takımın yıldızı zaten seçilmiş!' });
+            await db.query('UPDATE matches SET motm_home_user_id = $1 WHERE id = $2', [req.body.motmUserId, matchId]);
+        } else if (isAwayCaptain) {
+            if (match.motm_away_user_id) return res.status(400).json({ error: 'Konuk takımın yıldızı zaten seçilmiş!' });
+            await db.query('UPDATE matches SET motm_away_user_id = $1 WHERE id = $2', [req.body.motmUserId, matchId]);
+        } else {
+            return res.status(403).json({ error: 'Bu maça yıldız seçme yetkiniz yok.' });
+        }
+
         await db.query('UPDATE player_stats SET motm_count = motm_count + 1 WHERE user_id = $1', [req.body.motmUserId]);
-        res.json({ success: true, message: 'Maçın Yıldızı başarıyla seçildi! 🌟' });
-    } catch (err) { res.status(500).json({ error: 'Maçın yıldızı seçilemedi.' }); }
+        res.json({ success: true, message: 'Takımınızın Yıldızı başarıyla seçildi! 🌟' });
+    } catch (err) { 
+        console.error("MOTM ERROR:", err);
+        res.status(500).json({ error: 'Maçın yıldızı seçilemedi.' }); 
+    }
+});
+
+// Maç için kalan aksiyonları kontrol et (kaptan için)
+app.get('/api/matches/:id/actions', authenticateToken, async (req, res) => {
+    const matchId = req.params.id;
+    const userId = req.user.id;
+    try {
+        const matchQuery = `SELECT m.id, m.status, m.motm_home_user_id, m.motm_away_user_id, m.home_team_id, m.away_team_id,
+                            t1.captain_id as home_captain, t1.name as home_team_name,
+                            t2.captain_id as away_captain, t2.name as away_team_name
+                            FROM matches m
+                            JOIN teams t1 ON m.home_team_id = t1.id
+                            JOIN teams t2 ON m.away_team_id = t2.id
+                            WHERE m.id = $1`;
+        const matchResult = await db.query(matchQuery, [matchId]);
+        if (matchResult.rows.length === 0) return res.status(404).json({ error: 'Maç bulunamadı.' });
+
+        const match = matchResult.rows[0];
+        const isHomeCaptain = String(match.home_captain) === String(userId);
+        const isAwayCaptain = String(match.away_captain) === String(userId);
+        
+        if (!isHomeCaptain && !isAwayCaptain) return res.json({ canRate: false, canMotm: false });
+
+        const opponentTeamId = isHomeCaptain ? match.away_team_id : match.home_team_id;
+        const opponentName = isHomeCaptain ? match.away_team_name : match.home_team_name;
+        const myTeamId = isHomeCaptain ? match.home_team_id : match.away_team_id;
+
+        // Zaten değerlendirmiş mi?
+        const rateCheck = await db.query('SELECT id FROM team_ratings WHERE team_id = $1 AND rater_user_id = $2 AND match_id = $3', [opponentTeamId, userId, matchId]);
+        const canRate = rateCheck.rows.length === 0;
+
+        // MOTM kendi takımı için seçilmiş mi?
+        const canMotm = isHomeCaptain ? !match.motm_home_user_id : !match.motm_away_user_id;
+
+        res.json({ canRate, canMotm, opponentTeamId, opponentName, myTeamId });
+    } catch (err) { res.status(500).json({ error: 'Aksiyon kontrolü başarısız.' }); }
 });
 
 // ==========================================
@@ -543,13 +840,77 @@ app.get('/api/dashboard', authenticateToken, async (req, res) => {
     } catch (err) { res.status(500).json({ error: 'Dashboard verisi alınamadı.' }); }
 });
 
+
 app.get('/api/leaderboard', authenticateToken, async (req, res) => {
     try {
-        const qualityResult = await db.query(`SELECT id, name, logo_url, COALESCE(quality_score, 0) as quality_score, COALESCE(fair_play_score, 0) as fair_play_score, COALESCE(rating_count, 0) as rating_count FROM teams ORDER BY quality_score DESC, rating_count DESC LIMIT 50`);
-        const fairPlayResult = await db.query(`SELECT id, name, logo_url, COALESCE(quality_score, 0) as quality_score, COALESCE(fair_play_score, 0) as fair_play_score, COALESCE(rating_count, 0) as rating_count FROM teams ORDER BY fair_play_score DESC, rating_count DESC LIMIT 50`);
-        res.json({ quality: qualityResult.rows, fairPlay: fairPlayResult.rows });
-    } catch (err) { res.status(500).json({ error: 'Liderlik tablosu alınamadı.' }); }
+        // ŞEHİR LİGİ TABLOSU: Galibiyet, beraberlik, mağlubiyet ve averaj bazlı sıralama
+        // Puan: Galibiyet=3, Beraberlik=1, Mağlubiyet=0
+        // Averaj: Atılan gol - Yenilen gol
+        const leagueQuery = `
+            SELECT 
+                t.id,
+                t.name,
+                t.logo_url,
+                COALESCE(t.played, 0) as played,
+                COALESCE(t.wins, 0) as wins,
+                COALESCE(t.draws, 0) as draws,
+                COALESCE(t.losses, 0) as losses,
+                COALESCE(t.goals_for, 0) as goals_for,
+                COALESCE(t.goals_against, 0) as goals_against,
+                (COALESCE(t.goals_for, 0) - COALESCE(t.goals_against, 0)) as goal_diff,
+                ((COALESCE(t.wins, 0) * 3) + COALESCE(t.draws, 0)) as points,
+                COALESCE(t.rank, 0) as rank,
+                COALESCE(t.fair_play_score, 0) as fair_play_score,
+                COALESCE(t.quality_score, 0) as quality_score,
+                COALESCE(t.rating_count, 0) as rating_count
+            FROM teams t
+            WHERE COALESCE(t.played, 0) > 0
+            ORDER BY 
+                points DESC,
+                goal_diff DESC,
+                goals_for DESC,
+                t.name ASC
+            LIMIT 50
+        `;
+
+        // CENTİLMENLİK TABLOSU: Fair play puanı bazlı (0 olan takımlar da dahil ediliyor)
+        const fairPlayQuery = `
+            SELECT 
+                t.id,
+                t.name,
+                t.logo_url,
+                COALESCE(t.played, 0) as played,
+                COALESCE(t.wins, 0) as wins,
+                COALESCE(t.draws, 0) as draws,
+                COALESCE(t.losses, 0) as losses,
+                COALESCE(t.goals_for, 0) as goals_for,
+                COALESCE(t.goals_against, 0) as goals_against,
+                COALESCE(t.fair_play_score, 0) as fair_play_score,
+                COALESCE(t.quality_score, 0) as quality_score,
+                COALESCE(t.rating_count, 0) as rating_count,
+                ((COALESCE(t.wins, 0) * 3) + COALESCE(t.draws, 0)) as points
+            FROM teams t
+            WHERE COALESCE(t.played, 0) > 0
+            ORDER BY 
+                fair_play_score DESC,
+                rating_count DESC,
+                t.name ASC
+            LIMIT 50
+        `;
+
+        const [leagueResult, fairPlayResult] = await Promise.all([
+            db.query(leagueQuery),
+            db.query(fairPlayQuery)
+        ]);
+
+        res.json({ quality: leagueResult.rows, fairPlay: fairPlayResult.rows });
+    } catch (err) { 
+        console.error('Leaderboard hatası:', err);
+        res.status(500).json({ error: 'Liderlik tablosu alınamadı.' }); 
+    }
 });
+
+
 
 app.get('/api/feed', authenticateToken, async (req, res) => {
     try {
@@ -581,8 +942,12 @@ app.get('/api/free-agents', authenticateToken, async (req, res) => {
             LEFT JOIN player_stats ps ON u.id = ps.user_id
             WHERE u.id NOT IN (SELECT captain_id FROM teams)
             AND u.id NOT IN (SELECT user_id FROM team_members WHERE status = 'approved')
+            AND u.id != $1
+            AND u.role != 'pitch_owner'
+            AND u.id NOT IN (SELECT blocked_id FROM user_blocks WHERE blocker_id = $1)
+            AND u.id NOT IN (SELECT blocker_id FROM user_blocks WHERE blocked_id = $1)
             ORDER BY u.created_at DESC LIMIT 50
-        `);
+        `, [req.user.id]);
         
         const formattedRows = result.rows.map(row => {
             let parsedAlts = [];
@@ -664,22 +1029,23 @@ io.on('connection', (socket) => {
 // Tesis Kaydı (Tesis Sahibi)
 app.post('/api/facilities', authenticateToken, async (req, res) => {
     const userId = req.user.id;
-    const { name, address, phone, latitude, longitude } = req.body;
+    const { name, location, address, latitude, longitude, capacity, pricePerHour, description } = req.body;
     
     if (!name) return res.status(400).json({ error: 'Tesis adı gereklidir.' });
     
     try {
-        // Kullanıcıyı facility_owner olarak güncelle
-        await db.query('UPDATE users SET role = $1 WHERE id = $2', ['facility_owner', userId]);
+        // Kullanıcıyı pitch_owner olarak güncelle
+        await db.query('UPDATE users SET role = $1, is_facility_owner = TRUE WHERE id = $2', ['pitch_owner', userId]);
         
         // Tesis kaydı
         const facility = await db.query(
-            'INSERT INTO facilities (owner_id, name, address, phone, latitude, longitude) VALUES ($1, $2, $3, $4, $5, $6) RETURNING *',
-            [userId, name, address, phone, latitude, longitude]
+            'INSERT INTO facilities (owner_id, name, location, address, latitude, longitude, capacity, price_per_hour, description) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *',
+            [userId, name, location, address, latitude, longitude, capacity || 14, pricePerHour || 0, description || '']
         );
         
         res.json({ message: 'Tesis başarıyla kaydedildi! 🏟️', facility: facility.rows[0], status: 'success' });
     } catch (err) { 
+        console.error(err);
         res.status(500).json({ error: 'Tesis kaydı başarısız.' }); 
     }
 });
@@ -719,6 +1085,20 @@ app.put('/api/facilities/:id', authenticateToken, async (req, res) => {
         res.json({ message: 'Tesis güncellendi! ✅', facility: updated.rows[0] });
     } catch (err) { 
         res.status(500).json({ error: 'Tesis güncellenemedi.' }); 
+    }
+});
+
+// ==========================================
+// 9.5 OYUNCU ENTEGRASYONU İÇİN TESİS APİLERİ
+// ==========================================
+
+// Tüm Tesisleri Getir (Oyuncular için)
+app.get('/api/facilities', authenticateToken, async (req, res) => {
+    try {
+        const facilities = await db.query('SELECT * FROM facilities ORDER BY created_at DESC');
+        res.json(facilities.rows);
+    } catch (err) {
+        res.status(500).json({ error: 'Tesisler getirilemedi.' });
     }
 });
 
@@ -817,13 +1197,164 @@ app.delete('/api/availability-slots/:id', authenticateToken, async (req, res) =>
 });
 
 // ==========================================
+// 10.5 MÜSAİTLİK TAKVİMİ (PITCH OWNER EKRANI)
+// ==========================================
+
+// Kendi tesisinin takvimini getir
+app.get('/api/facilities/my-calendar', authenticateToken, async (req, res) => {
+    const userId = req.user.id;
+    const { startDate, endDate } = req.query; // YYYY-MM-DD formatında
+
+    if (!startDate || !endDate) {
+        return res.status(400).json({ error: 'startDate ve endDate parametreleri zorunludur.' });
+    }
+
+    try {
+        // Önce kullanıcının tesisini bul
+        const facilityRes = await db.query('SELECT id FROM facilities WHERE owner_id = $1', [userId]);
+        if (facilityRes.rows.length === 0) {
+            return res.status(404).json({ error: 'Size ait bir tesis bulunamadı.' });
+        }
+        const facilityId = facilityRes.rows[0].id;
+
+        // İlgili tarih aralığındaki rezervasyonları getir
+        // Eğer maç ile ilişkiliyse takımların isimlerini de getirebiliriz.
+        // Ama şimdilik basit tutalım: booked_slots tablosu
+        const bookedSlots = await db.query(
+            `SELECT bs.*, 
+                    TO_CHAR(bs.booking_date, 'YYYY-MM-DD') as booked_date,
+                    bs.booking_type as status,
+                    COALESCE(m.id, 0) as match_id,
+                    t_home.name as home_team, 
+                    t_away.name as away_team
+             FROM booked_slots bs
+             LEFT JOIN matches m ON bs.match_id = m.id
+             LEFT JOIN teams t_home ON m.home_team_id = t_home.id
+             LEFT JOIN teams t_away ON m.away_team_id = t_away.id
+             WHERE bs.facility_id = $1 AND bs.booking_date >= $2 AND bs.booking_date <= $3
+             ORDER BY bs.booking_date, bs.start_time`,
+            [facilityId, startDate, endDate]
+        );
+
+        res.json({ slots: bookedSlots.rows });
+    } catch (err) {
+        console.error(err);
+        res.status(500).json({ error: 'Takvim getirilemedi.' });
+    }
+});
+
+// Manuel rezervasyon oluştur (Yeşil slota tıklandığında)
+app.post('/api/facilities/book-slot', authenticateToken, async (req, res) => {
+    const userId = req.user.id;
+    const { bookedDate, startTime, endTime, note } = req.body;
+
+    if (!bookedDate || !startTime || !endTime) {
+        return res.status(400).json({ error: 'Eksik veriler.' });
+    }
+
+    try {
+        // Tesis kontrolü
+        const facilityRes = await db.query('SELECT id FROM facilities WHERE owner_id = $1', [userId]);
+        if (facilityRes.rows.length === 0) {
+            return res.status(403).json({ error: 'Tesis bulunamadı veya yetkiniz yok.' });
+        }
+        const facilityId = facilityRes.rows[0].id;
+
+        // Çakışma kontrolü
+        const conflictCheck = await db.query(
+            'SELECT id FROM booked_slots WHERE facility_id = $1 AND booking_date = $2 AND start_time = $3',
+            [facilityId, bookedDate, startTime]
+        );
+        if (conflictCheck.rows.length > 0) {
+            return res.status(400).json({ error: 'Bu saat zaten dolu.' });
+        }
+
+        // Manuel rezervasyon için
+        const newSlot = await db.query(
+            'INSERT INTO booked_slots (facility_id, booking_date, start_time, end_time, booking_type) VALUES ($1, $2, $3, $4, $5) RETURNING *, TO_CHAR(booking_date, \'YYYY-MM-DD\') as booked_date, booking_type as status',
+            [facilityId, bookedDate, startTime, endTime, 'manuel']
+        );
+
+        res.json({ message: 'Rezervasyon başarıyla oluşturuldu.', slot: newSlot.rows[0] });
+    } catch (err) {
+        console.error(err);
+        res.status(500).json({ error: 'Rezervasyon yapılamadı.' });
+    }
+});
+
+// Belirli Bir Tesisi Getir
+app.get('/api/facilities/:facilityId', authenticateToken, async (req, res) => {
+    const { facilityId } = req.params;
+    try {
+        const facility = await db.query('SELECT * FROM facilities WHERE id = $1', [facilityId]);
+        if (facility.rows.length === 0) return res.status(404).json({ error: 'Tesis bulunamadı.' });
+        res.json(facility.rows[0]);
+    } catch (err) {
+        res.status(500).json({ error: 'Tesis detayı getirilemedi.' });
+    }
+});
+
+// Belirli Bir Tesisin Takvimini Getir (Oyuncular için)
+app.get('/api/facilities/:facilityId/calendar', authenticateToken, async (req, res) => {
+    const { facilityId } = req.params;
+    const { startDate, endDate } = req.query; // YYYY-MM-DD
+    
+    if (!startDate || !endDate) return res.status(400).json({ error: 'startDate ve endDate zorunludur.' });
+    
+    try {
+        const bookedSlots = await db.query(
+            'SELECT *, TO_CHAR(booking_date, \'YYYY-MM-DD\') as booked_date, booking_type as status FROM booked_slots WHERE facility_id = $1 AND booking_date >= $2 AND booking_date <= $3 ORDER BY booking_date, start_time',
+            [facilityId, startDate, endDate]
+        );
+        res.json({ slots: bookedSlots.rows });
+    } catch (err) {
+        res.status(500).json({ error: 'Takvim getirilemedi.' });
+    }
+});
+
+// Oyuncu/Kaptan Tarafından Takvimden Saat Rezerve Etme
+app.post('/api/facilities/:facilityId/book-player', authenticateToken, async (req, res) => {
+    const userId = req.user.id;
+    const { facilityId } = req.params;
+    const { bookedDate, startTime, endTime } = req.body;
+
+    if (!bookedDate || !startTime || !endTime) return res.status(400).json({ error: 'Eksik veriler.' });
+
+    try {
+        // Kullanıcının kaptan olup olmadığını kontrol et
+        const captainCheck = await db.query('SELECT id FROM teams WHERE captain_id = $1 LIMIT 1', [userId]);
+        if (captainCheck.rows.length === 0) {
+            return res.status(403).json({ error: 'Sadece takım kaptanları saha rezervasyonu yapabilir.' });
+        }
+
+        // Çakışma kontrolü
+        const conflictCheck = await db.query(
+            'SELECT id FROM booked_slots WHERE facility_id = $1 AND booking_date = $2 AND start_time = $3',
+            [facilityId, bookedDate, startTime]
+        );
+        if (conflictCheck.rows.length > 0) return res.status(400).json({ error: 'Bu saat zaten dolu.' });
+
+        // Rezervasyonu yap
+        const newSlot = await db.query(
+            'INSERT INTO booked_slots (facility_id, booking_date, start_time, end_time, booking_type) VALUES ($1, $2, $3, $4, $5) RETURNING *, TO_CHAR(booking_date, \'YYYY-MM-DD\') as booked_date, booking_type as status',
+            [facilityId, bookedDate, startTime, endTime, 'player_booking']
+        );
+
+        res.json({ message: 'Rezervasyon başarıyla yapıldı!', slot: newSlot.rows[0] });
+    } catch (err) {
+        console.error(err);
+        res.status(500).json({ error: 'Rezervasyon yapılamadı.' });
+    }
+});
+
+// ==========================================
 // 11. TURNUVA YÖNETİMİ
 // ==========================================
 
 // Turnuva Oluştur
 app.post('/api/tournaments', authenticateToken, async (req, res) => {
     const userId = req.user.id;
-    const { facilityId, name, description, tournamentDate, startTime, maxTeams, entryFee, prizePool, bracketType } = req.body;
+    const { facilityId, name, description, tournamentDate, endDate, startTime, maxTeams, entryFee, prizePool, bracketType } = req.body;
     
     if (!facilityId || !name || !tournamentDate) {
         return res.status(400).json({ error: 'Eksik veriler.' });
@@ -837,8 +1368,8 @@ app.post('/api/tournaments', authenticateToken, async (req, res) => {
         }
         
         const tournament = await db.query(
-            'INSERT INTO tournaments (facility_id, name, description, tournament_date, start_time, max_teams, entry_fee, prize_pool, bracket_type) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *',
-            [facilityId, name, description, tournamentDate, startTime, maxTeams, entryFee, prizePool, bracketType || 'single_elimination']
+            'INSERT INTO tournaments (facility_id, name, description, tournament_date, end_date, start_time, max_teams, entry_fee, prize_pool, bracket_type) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING *',
+            [facilityId, name, description, tournamentDate, endDate || null, startTime, maxTeams, entryFee, prizePool, bracketType || 'single_elimination']
         );
         
         // Turnuva için booked_slot oluştur (varsayılan olarak 5 saat tutma)
@@ -849,14 +1380,24 @@ app.post('/api/tournaments', authenticateToken, async (req, res) => {
         
         try {
             await db.query(
-                'INSERT INTO booked_slots (facility_id, tournament_id, booked_date, start_time, end_time) VALUES ($1, $2, $3, $4, $5)',
-                [facilityId, tournamentId, tournamentDate, startTime, endTimeStr]
+                'INSERT INTO booked_slots (facility_id, tournament_id, booking_date, start_time, end_time, booking_type) VALUES ($1, $2, $3, $4, $5, $6)',
+                [facilityId, tournamentId, tournamentDate, startTime, endTimeStr, 'tournament']
             );
         } catch (slotErr) {
             console.error('Booked slot oluşturulamadı:', slotErr.message);
             // Hata olsa da tournament'u oluşturduk, devam edelim
         }
         
+        // Feed (Haber Akışı) Duyurusu Ekle
+        try {
+            await db.query(
+                'INSERT INTO feed_events (event_type, title, description, icon_type, reference_id) VALUES ($1, $2, $3, $4, $5)', 
+                ['tournament_new', 'Yeni Turnuva Duyurusu!', `${name} turnuvası için kayıtlar başladı. Toplam ${maxTeams} takım aranıyor.`, 'trophy', tournamentId]
+            );
+        } catch (feedErr) {
+            console.error('Feed event oluşturulamadı:', feedErr.message);
+        }
+
         res.json({ message: 'Turnuva oluşturuldu! 🏆', tournament: tournament.rows[0], status: 'success' });
     } catch (err) { 
         res.status(500).json({ error: 'Turnuva oluşturulamadı.' }); 
@@ -1001,8 +1542,8 @@ app.post('/api/tournaments/:tournamentId/generate-bracket', authenticateToken, a
     const userId = req.user.id;
     
     try {
-        // Sahiplik kontrolü
-        const tournament = await db.query('SELECT f.owner_id FROM tournaments t JOIN facilities f ON t.facility_id = f.id WHERE t.id = $1', [tournamentId]);
+        // Sahiplik kontrolü ve Turnuva adını alma
+        const tournament = await db.query('SELECT f.owner_id, t.name FROM tournaments t JOIN facilities f ON t.facility_id = f.id WHERE t.id = $1', [tournamentId]);
         if (tournament.rows.length === 0) return res.status(404).json({ error: 'Turnuva bulunamadı.' });
         if (tournament.rows[0].owner_id !== userId) {
             return res.status(403).json({ error: 'Yetkiniz yok.' });
@@ -1032,6 +1573,17 @@ app.post('/api/tournaments/:tournamentId/generate-bracket', authenticateToken, a
         // Turnuva statusunu 'ongoing' yap
         await db.query('UPDATE tournaments SET status = $1 WHERE id = $2', ['ongoing', tournamentId]);
         
+        // Feed (Haber Akışı) Duyurusu Ekle
+        try {
+            const tName = tournament.rows[0].name;
+            await db.query(
+                'INSERT INTO feed_events (event_type, title, description, icon_type, reference_id) VALUES ($1, $2, $3, $4, $5)', 
+                ['tournament_start', 'Turnuva Başladı!', `${tName} turnuvasında kuralar çekildi ve heyecan başladı!`, 'trophy', tournamentId]
+            );
+        } catch (feedErr) {
+            console.error('Feed event oluşturulamadı:', feedErr.message);
+        }
+
         res.json({ 
             message: `Fikstür oluşturuldu! ${matchCount} maç planlandı. 📋`, 
             bracket: bracket,
@@ -1137,6 +1689,20 @@ app.put('/api/tournaments/:tournamentId/match/:matchId/score', authenticateToken
         console.error(err);
         res.status(500).json({ error: 'Skor kaydedilemedi.' }); 
     }
+});
+
+// GLOBAL HATA YAKALAYICI - JSON parse ve body-size hatalarını yakala
+// Express body-parser hataları (413 Payload Too Large, 400 Bad Request vb.)
+// Bu olmadan Express HTML hata sayfası döner ve frontend crash olur.
+app.use((err, req, res, next) => {
+    if (err.type === 'entity.too.large') {
+        return res.status(413).json({ error: 'Gönderilen veri çok büyük. Lütfen daha küçük bir dosya deneyin.' });
+    }
+    if (err instanceof SyntaxError && err.status === 400 && 'body' in err) {
+        return res.status(400).json({ error: 'Geçersiz JSON formatı.' });
+    }
+    console.error('Beklenmeyen sunucu hatası:', err);
+    res.status(500).json({ error: 'Beklenmeyen bir sunucu hatası oluştu.' });
 });
 
 // SUNUCUYU BAŞLAT

@@ -1,22 +1,23 @@
 import React from 'react';
 import { Tabs } from 'expo-router';
-import Colors from '../../src/constants/Colors';
+import { useTheme } from '../../src/context/ThemeContext';
 import { Home, CalendarDays, Trophy, User, Building } from 'lucide-react-native';
 import { useAuth } from '../../src/context/AuthContext';
 
 export default function MainLayout() {
   const { isFacilityOwner } = useAuth();
+  const { colors, isDark } = useTheme();
 
   return (
     <Tabs
       screenOptions={{
         headerShown: false,
-        tabBarActiveTintColor: Colors.primary,
-        tabBarInactiveTintColor: Colors.secondary,
+        tabBarActiveTintColor: colors.primary,
+        tabBarInactiveTintColor: colors.secondary,
         tabBarStyle: {
-          backgroundColor: Colors.white,
+          backgroundColor: isDark ? colors.card : colors.white,
           borderTopWidth: 1,
-          borderTopColor: '#f0f0f0',
+          borderTopColor: isDark ? colors.border : '#f0f0f0',
           height: 60,
           paddingBottom: 10,
           paddingTop: 5,
@@ -56,11 +57,18 @@ export default function MainLayout() {
       />
 
       <Tabs.Screen
-        name="facilities"
+        name="facilities/index"
         options={{
-          title: 'Tesisim',
-          tabBarIcon: ({ color, size }) => <Building size={size} color={color} />,
-          href: isFacilityOwner ? undefined : null, // Sahibi değilse gizle
+          href: null,
+          headerShown: false,
+        }}
+      />
+
+      <Tabs.Screen
+        name="facilities/[id]"
+        options={{
+          href: null,
+          headerShown: false,
         }}
       />
 

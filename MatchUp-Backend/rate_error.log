@@ -1,0 +1,4 @@
+error: duplicate key value violates unique constraint "team_ratings_team_id_rater_user_id_key"\nerror: duplicate key value violates unique constraint "team_ratings_team_id_rater_user_id_key"
+    at C:\Projelerim\MatchUp-Monorepo\MatchUp-Backend\node_modules\pg-pool\index.js:45:11
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async C:\Projelerim\MatchUp-Monorepo\MatchUp-Backend\server.js:671:9

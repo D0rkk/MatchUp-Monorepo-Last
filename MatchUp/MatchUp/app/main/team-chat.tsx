@@ -70,16 +70,17 @@ export default function TeamChatScreen() {
     };
 
     const renderMessage = ({ item }: { item: any }) => {
-        const isMyMessage = item.user_id === user?.id;
+        const messageUserId = item.user_id || item.userId;
+        const isMyMessage = messageUserId === user?.id;
 
         return (
             <View style={[styles.messageWrapper, isMyMessage ? styles.myMessageWrapper : styles.otherMessageWrapper]}>
                 {!isMyMessage && (
-                    <Image source={{ uri: item.avatar_url || "https://models.readyplayer.me/64b5853a00959441295321e2.png?bodyType=halfbody" }} style={styles.messageAvatar} />
+                    <Image source={{ uri: item.avatar_url || item.avatarUrl || "https://models.readyplayer.me/64b5853a00959441295321e2.png?bodyType=halfbody" }} style={styles.messageAvatar} />
                 )}
                 
                 <View style={[styles.messageBubble, isMyMessage ? styles.myMessageBubble : styles.otherMessageBubble]}>
-                    {!isMyMessage && <Text style={styles.senderName}>{item.user_name?.split(' ')[0]}</Text>}
+                    {!isMyMessage && <Text style={styles.senderName}>{(item.user_name || item.userName)?.split(' ')[0]}</Text>}
                     <Text style={[styles.messageText, isMyMessage ? { color: 'white' } : { color: Colors.dark }]}>
                         {item.message}
                     </Text>
